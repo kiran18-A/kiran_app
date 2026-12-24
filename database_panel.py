@@ -26,13 +26,6 @@ def get_database():
 
 
 @lru_cache(maxsize=1)
-def get_users_collection():
-    users = get_database()["users"]
-    users.create_index("email", unique=True)
-    return users
-
-
-@lru_cache(maxsize=1)
 def get_conversations_collection():
     conversations = get_database()["conversations"]
     conversations.create_index([("user_id", 1), ("updated_at", -1)])

@@ -1,9 +1,18 @@
+import hmac
+import os
+
 import streamlit as st
+from dotenv import load_dotenv
 from PIL import Image
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from database_panel import load_latest_conversation, save_conversation_messages
-from login import render_login_page
+from data.owner import add_owner_fact, get_owner_facts, update_owner_fact
+from personal_info import answer_profile_question
+
+load_dotenv()
+
+PROFILE_OWNER_ID = "owner"
 
 logo = Image.open("static/logo.png")
 st.set_page_config(
@@ -198,43 +207,6 @@ st.markdown(
         min-height: 44px;
         border-radius: 13px;
     }
-    [data-testid="stForm"] {
-        padding: 1.25rem;
-        border: 1px solid var(--line);
-        border-radius: 22px;
-        background: rgba(17, 19, 28, 0.7);
-    }
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 0.5rem;
-        background: transparent;
-    }
-    .stTabs [data-baseweb="tab"] {
-        border-radius: 12px;
-        color: var(--muted);
-    }
-    .stTabs [aria-selected="true"] {
-        color: var(--text);
-    }
-    .stTextInput [data-baseweb="input"] {
-        border-radius: 12px;
-        background: rgba(10, 12, 18, 0.7);
-    }
-    .auth-heading {
-        margin: 0.4rem 0 1.4rem;
-    }
-    .auth-heading h1 {
-        color: var(--text);
-        font-size: clamp(2rem, 4vw, 2.8rem);
-        font-weight: 700;
-        letter-spacing: -0.065em;
-        line-height: 1.08;
-        margin: 0.9rem 0 0.55rem;
-    }
-    .auth-heading p {
-        color: var(--muted);
-        line-height: 1.65;
-        margin: 0;
-    }
     @media (max-width: 700px) {
         [data-testid="stMainBlockContainer"] {
             padding: 1.5rem 1rem 7rem;
@@ -251,43 +223,40 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-if st.session_state.get("authenticated_user") is None:
-    render_login_page()
+try:
+    profile_records = get_owner_facts()
+    if not st.session_state.get("owner_conversation_loaded", False):
+        conversation = load_latest_conversation(PROFILE_OWNER_ID)
+        if conversation is None:
+            st.session_state.conversation_id = None
+            st.session_state.messages = []
+        else:
+            st.session_state.conversation_id, st.session_state.messages = conversation
+        st.session_state.owner_conversation_loaded = True
+except RuntimeError as error:
+    st.error(str(error))
+    st.stop()
+except PyMongoError:
+    st.error("Could not load your profile and conversations. Check the MongoDB connection.")
     st.stop()
 
-if not st.session_state.get("conversation_loaded", False):
-    try:
-        conversation = load_latest_conversation(
-            st.session_state.authenticated_user["id"]
-        )
-    except RuntimeError as error:
-        st.error(str(error))
-        st.stop()
-    except PyMongoError:
-        st.error("Could not load your conversations. Please try again.")
-        st.stop()
+profile_facts = [
+    f"{fact['category']}: {fact['field']}: {fact['value']}"
+    for fact in profile_records
+]
 
-    if conversation is None:
-        st.session_state.conversation_id = None
-        st.session_state.messages = []
-    else:
-        st.session_state.conversation_id, st.session_state.messages = conversation
-    st.session_state.conversation_loaded = True
+notice = st.session_state.pop("profile_admin_notice", None)
+if notice:
+    st.success(notice)
 
 def add_message(prompt: str) -> bool:
     new_messages = [
         {"role": "user", "content": prompt},
-        {
-            "role": "assistant",
-            "content": (
-                "Your message is in this demo conversation. Connect a language "
-                "model or chat API in  `app.py` to enable generated responses."
-            ),
-        },
+        {"role": "assistant", "content": answer_profile_question(prompt, profile_facts)},
     ]
     try:
         conversation_id = save_conversation_messages(
-            st.session_state.authenticated_user["id"],
+            PROFILE_OWNER_ID,
             st.session_state.conversation_id,
             new_messages,
         )
@@ -303,31 +272,137 @@ def add_message(prompt: str) -> bool:
     return True
 
 
+def render_admin_panel(profile_records: list[dict[str, str]]) -> None:
+    with st.expander("Admin panel", expanded=False):
+        if not st.session_state.get("admin_authenticated", False):
+            with st.form("admin_login_form"):
+                username = st.text_input("Admin username", key="admin_username")
+                password = st.text_input(
+                    "Admin password",
+                    type="password",
+                    key="admin_password",
+                )
+                login = st.form_submit_button(
+                    "Unlock admin panel",
+                    use_container_width=True,
+                )
+
+            if login:
+                expected_username = os.getenv("ADMIN_USERNAME", "")
+                expected_password = os.getenv("ADMIN_PASSWORD", "")
+                if not expected_username or not expected_password:
+                    st.error("Set ADMIN_USERNAME and ADMIN_PASSWORD in your local .env file.")
+                else:
+                    credentials_match = hmac.compare_digest(
+                        username.encode("utf-8"),
+                        expected_username.encode("utf-8"),
+                    ) & hmac.compare_digest(
+                        password.encode("utf-8"),
+                        expected_password.encode("utf-8"),
+                    )
+                    if credentials_match:
+                        st.session_state.admin_authenticated = True
+                        st.rerun()
+                    else:
+                        st.error("Admin username or password is incorrect.")
+            return
+
+        st.caption("Add or edit the profile details used by chat.")
+        if st.button("Lock admin panel", key="lock_admin_panel"):
+            st.session_state.admin_authenticated = False
+            st.rerun()
+
+        with st.form("add_profile_fact_form"):
+            category = st.text_input("Category", key="new_profile_category")
+            field = st.text_input("Information", key="new_profile_field")
+            value = st.text_area("Details", key="new_profile_value")
+            add_fact = st.form_submit_button("Add information", use_container_width=True)
+
+        if add_fact:
+            try:
+                add_owner_fact(category, field, value)
+            except ValueError as error:
+                st.error(str(error))
+            except DuplicateKeyError:
+                st.error("That information field already exists in this category.")
+            except PyMongoError:
+                st.error("Could not add this information. Please try again.")
+            else:
+                st.session_state.profile_admin_notice = "Profile information added."
+                st.rerun()
+
+        if not profile_records:
+            st.info("Add your first profile detail above.")
+            return
+
+        st.divider()
+        facts_by_id = {fact["id"]: fact for fact in profile_records}
+        selected_id = st.selectbox(
+            "Select information to edit",
+            list(facts_by_id),
+            format_func=lambda fact_id: (
+                f"{facts_by_id[fact_id]['category']} — {facts_by_id[fact_id]['field']}"
+            ),
+        )
+        selected_fact = facts_by_id[selected_id]
+        with st.form(f"edit_profile_fact_{selected_id}"):
+            edited_category = st.text_input(
+                "Category",
+                value=selected_fact["category"],
+                key=f"edit_category_{selected_id}",
+            )
+            edited_field = st.text_input(
+                "Information",
+                value=selected_fact["field"],
+                key=f"edit_field_{selected_id}",
+            )
+            edited_value = st.text_area(
+                "Details",
+                value=selected_fact["value"],
+                key=f"edit_value_{selected_id}",
+            )
+            save_fact = st.form_submit_button("Save changes", use_container_width=True)
+
+        if save_fact:
+            try:
+                update_owner_fact(
+                    selected_id,
+                    edited_category,
+                    edited_field,
+                    edited_value,
+                )
+            except ValueError as error:
+                st.error(str(error))
+            except RuntimeError as error:
+                st.error(str(error))
+            except DuplicateKeyError:
+                st.error("That information field already exists in this category.")
+            except PyMongoError:
+                st.error("Could not update this information. Please try again.")
+            else:
+                st.session_state.profile_admin_notice = "Profile information updated."
+                st.rerun()
+
+
 with st.sidebar:
     st.markdown(
         '<div class="brand"><span class="brand-mark">K</span> KA</div>',
         unsafe_allow_html=True,
     )
-    st.caption(f"Signed in as {st.session_state.authenticated_user['email']}")
+    st.caption("Personal profile assistant")
     if st.button("＋  New conversation", type="primary", use_container_width=True):
         st.session_state.messages = []
         st.session_state.conversation_id = None
         st.rerun()
 
+    render_admin_panel(profile_records)
+
     st.write("")
     st.markdown(
-        '<div class="sidebar-note"><span class="mode-dot"></span><strong>Saved to your account</strong><br>'
-        "Your conversations stay available when you return.</div>",
+        '<div class="sidebar-note"><span class="mode-dot"></span><strong>Profile and chat data</strong><br>'
+        "Information and conversation history are stored in MongoDB. Chat is open; admin edits require a password.</div>",
         unsafe_allow_html=True,
     )
-    st.write("")
-    st.caption("AI replies are currently in demo mode.")
-    st.write("")
-    if st.button("Log out", use_container_width=True):
-        st.session_state.authenticated_user = None
-        for key in ("messages", "conversation_id", "conversation_loaded"):
-            st.session_state.pop(key, None)
-        st.rerun()
 
 if st.session_state.messages:
     st.markdown(
@@ -341,17 +416,17 @@ if st.session_state.messages:
 else:
     st.markdown(
         '<div class="welcome"><span class="eyebrow">A SPACE FOR YOUR IDEAS</span>'
-        '<h1 class="hero-title">What would you like to<br><span>explore?</span></h1>'
-        '<p class="hero-copy">Start with a question, shape an idea, or take the first step '
-        'on something new. Your conversations are saved automatically.</p></div>',
+        '<h1 class="hero-title">Ask me about<br><span>yourself.</span></h1>'
+        '<p class="hero-copy">Get answers from your personal profile workbook. Ask a question '
+        "or ask me to tell you everything I know about you.</p></div>",
         unsafe_allow_html=True,
     )
     st.markdown('<div class="section-label">A few ideas to get you started</div>', unsafe_allow_html=True)
     prompt_columns = st.columns(3)
     starter_prompts = [
-        "Help me brainstorm fresh ideas",
-        "Explain a complex topic simply",
-        "Help me plan a project",
+        "Tell me everything in my profile",
+        "What skills and experience do I have?",
+        "What contact details are in my profile?",
     ]
     for column, suggestion in zip(prompt_columns, starter_prompts):
         with column:
