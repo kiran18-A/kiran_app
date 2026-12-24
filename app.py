@@ -268,6 +268,11 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     st.caption("Personal profile assistant")
+    st.page_link(
+        "pages/Admin.py",
+        label="Admin panel",
+        icon=":material/admin_panel_settings:",
+    )
     if st.button("＋  New conversation", type="primary", use_container_width=True):
         st.session_state.messages = []
         st.session_state.conversation_id = None

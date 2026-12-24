@@ -2,18 +2,23 @@ import os
 from datetime import datetime, timezone
 from functools import lru_cache
 
+import streamlit as st
 from bson import ObjectId
 from dotenv import load_dotenv
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
+from streamlit.errors import StreamlitSecretNotFoundError
 
 load_dotenv()
 
 
 @lru_cache(maxsize=1)
 def get_database():
-    url = os.getenv("MONGO_URL")
-    url = st.secrets["MONGO_URL"]
+    try:
+        url = st.secrets.get("MONGO_URL")
+    except StreamlitSecretNotFoundError:
+        url = None
+    url = url or os.getenv("MONGO_URL")
     if not url:
         raise RuntimeError("Database is not configured. Set MONGO_URL.")
 
