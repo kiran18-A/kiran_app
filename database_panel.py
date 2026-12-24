@@ -13,6 +13,7 @@ load_dotenv()
 @lru_cache(maxsize=1)
 def get_database():
     url = os.getenv("MONGO_URL")
+    url = st.secrets["MONGO_URL"]
     if not url:
         raise RuntimeError("Database is not configured. Set MONGO_URL.")
 
